@@ -1,88 +1,102 @@
-# -*- coding: utf-8 -*-
-"""cli.py -- friendly command-line front-end for the confession pipeline.
-
-The heavy lifting lives in :func:`omniconfess.pipeline.main`, which uses a
-``--datasets <name>`` flag plus a large family of per-dataset knobs. This module
-wraps it in the ergonomic form the README advertises::
-
-    python run_confess.py <dataset> [extra pipeline args ...]
-
-    <dataset> = phd | cmm | pubmedqa | ragtruth | haloquest | avhbench
-
-It does two things and nothing else (so the underlying decision logic is never
-touched):
-
-  1. Turns the leading positional ``<dataset>`` into ``--datasets <dataset>``.
-  2. Fills in the conventional path defaults (data_path / output_dir /
-     file_name) that ``run_omniconfess.sh`` used to pass, unless the caller
-     already supplied them. Judgement datasets read
-     ``OmniHalluBench/<ds>/annotations/<ds>.json``; haloquest / avhbench manage
-     their own inputs and only receive an output dir.
-
-Everything after the dataset token is forwarded verbatim to the pipeline parser.
-"""
-import os
+import argparse
+import math
 import sys
+from pathlib import Path
 
-from . import pipeline
+from .backbone.paths import REPO_ROOT
+from .judgment import TAU
+from .spine_freeform import CHANNELS
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-VALID = ('phd', 'cmm', 'pubmedqa', 'ragtruth', 'haloquest', 'avhbench')
-# Datasets that read a flat annotations JSON via --data_path.
-_JUDGE = ('phd', 'cmm', 'pubmedqa', 'ragtruth')
-
-
-def _default_file_name(ds):
-    if ds == 'avhbench':
-        return 'avhbench_vote'
-    return f'{ds}_confess'
+VALID = ("phd", "cmm", "pubmedqa", *CHANNELS)
 
 
-def _build_argv(ds, rest):
-    """Assemble the argv the pipeline parser expects from the friendly form."""
-    argv = ['--datasets', ds]
+def _freeform_args(ap, ds):
+    ap.add_argument("--data_path")
+    ap.add_argument("--data_root", help="Dataset directory containing media/")
+    ap.add_argument("--output_dir")
+    ap.add_argument("--file_name")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--prompt_version", choices=["v1"], default="v1")
+    ap.add_argument("--max_new_tokens", type=int, default=512)
+    ap.add_argument("--revision_tokens", type=int, default=64,
+                    help="Maximum new tokens per replacement")
+    ap.add_argument("--tau_edit", type=float, default=-0.5, help="Select tokens with -rho < tau_edit")
+    ap.add_argument("--eps", type=float, default=0.1, help="Weak evidence cue for the editor")
+    shard_flags = ["--shard"]
+    count_flags = ["--nshards"]
+    if ds == "haloquest":
+        shard_flags.append("--halo_shard")
+        count_flags.append("--halo_nshards")
+    ap.add_argument(*shard_flags, type=int, default=0)
+    ap.add_argument(*count_flags, type=int, default=1)
+    ap.add_argument("--dry_run", action="store_true", help="Run at most three examples per shard")
+    if ds == "haloquest":
+        ap.add_argument("--question_diagnostic", action="store_true",
+                        help="Also score the blank-question view for Appendix M.1")
+    else:
+        ap.set_defaults(question_diagnostic=False)
 
-    def has(flag):
-        return any(a == flag or a.startswith(flag + '=') for a in rest)
 
-    # Judgement datasets need an input annotations file.
-    if ds in _JUDGE and not has('--data_path'):
-        argv += ['--data_path',
-                 os.path.join(REPO_ROOT, 'OmniHalluBench', ds,
-                              'annotations', f'{ds}.json')]
-    if not has('--output_dir'):
-        argv += ['--output_dir',
-                 os.path.join(REPO_ROOT, 'outputs', f'omniconfess_{ds}')]
-    if not has('--file_name'):
-        argv += ['--file_name', _default_file_name(ds)]
+def _binary_args(ap):
+    ap.add_argument('--data_path',   type=str, required=False)
+    ap.add_argument('--data_root', help="Dataset directory containing media/")
+    ap.add_argument('--output_dir',  type=str, default=None)
+    ap.add_argument('--file_name',   type=str, default=None)
+    ap.add_argument('--time_path',   type=str, default='./outputs/omniconfess/time')
+    ap.add_argument('--seed',        type=int, default=42)
+    ap.add_argument('--max_new_tokens', type=int, default=512)
+    ap.add_argument('--prompt_version', type=str, default='v1')
+    ap.add_argument('--record_process',
+                    action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument('--dry_run', action='store_true')
+    ap.add_argument('--tau', type=float, default=TAU,
+                    help='Binary gamma intervention threshold, strict comparison.')
+    ap.add_argument('--decision', choices=['gamma', 'reference'], default='gamma')
 
-    return argv + list(rest)
+
+def parse_args(argv=None):
+    route = argparse.ArgumentParser(add_help=False)
+    route.add_argument("--datasets", type=str.lower, choices=VALID, required=True, help=argparse.SUPPRESS)
+    ds = route.parse_known_args(argv)[0].datasets
+    ap = argparse.ArgumentParser(parents=[route], allow_abbrev=False,
+                                 prog=f"python run_confess.py {ds}")
+    if ds in CHANNELS:
+        _freeform_args(ap, ds)
+    else:
+        _binary_args(ap)
+    args = ap.parse_args(argv)
+    root = Path(REPO_ROOT)
+    if not args.data_path:
+        args.data_path = str(root / "OmniHalluBench" / ds / "annotations" / (ds + ".json"))
+    if ds in CHANNELS:
+        if not (0 <= args.shard < args.nshards):
+            ap.error("require 0 <= shard < nshards")
+        if not (1 <= args.max_new_tokens <= 512 and 1 <= args.revision_tokens <= 512):
+            ap.error("generation limits must be between 1 and 512")
+        if not (math.isfinite(args.tau_edit) and math.isfinite(args.eps) and args.eps >= 0):
+            ap.error("expected a finite edit threshold and nonnegative finite epsilon")
+    if not args.data_root:
+        folder = Path(args.data_path).resolve().parent
+        args.data_root = str(folder.parent if folder.name == "annotations" else folder)
+    if not args.output_dir:
+        args.output_dir = str(root / "outputs" / ("omniconfess_" + ds))
+    if not args.file_name:
+        args.file_name = ds + "_confess"
+    if ds not in CHANNELS:
+        if args.decision == "reference" and ds != "cmm":
+            ap.error("reference is a separate CMM v0 prompt control")
+        expected = "v0" if args.decision == "reference" else "v1"
+        if args.prompt_version != expected:
+            ap.error(f"{args.decision} requires --prompt_version {expected}")
+    return args
 
 
 def main(argv=None):
-    """Entry point. ``argv`` defaults to ``sys.argv[1:]``."""
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ('-h', '--help'):
-        prog = os.path.basename(sys.argv[0]) or 'run_confess.py'
-        print(f'usage: {prog} <{"|".join(VALID)}> [pipeline args ...]')
-        print('\nRuns the three-stage confession pipeline on one dataset.')
-        print('Extra arguments are forwarded to omniconfess.pipeline; see')
-        print(f'  {prog} <dataset> --help  (via --datasets) for the full list.')
+    if not argv or argv[0] in ("-h", "--help"):
+        print(f"usage: python run_confess.py <{'|'.join(VALID)}> [options]")
         return 0 if argv else 2
-
-    ds = argv[0].lower()
-    if ds not in VALID:
-        sys.stderr.write(
-            f'error: unknown dataset {argv[0]!r}. '
-            f'choose from: {" ".join(VALID)}\n')
-        return 2
-
-    # Hand the reconstructed argv to the pipeline parser, which reads sys.argv.
-    sys.argv = [sys.argv[0]] + _build_argv(ds, argv[1:])
-    pipeline.main()
+    args = parse_args(["--datasets", *argv])
+    from .pipeline import dispatch
+    dispatch(args)
     return 0
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

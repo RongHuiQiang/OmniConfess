@@ -1,36 +1,18 @@
-# -*- coding: utf-8 -*-
-"""eval_unified.py -- unified scorer for all six OmniConfess benchmarks.
-
-Routing by filename:
-  cmm / phd / pubmedqa  ->  evaluate_judgment_tasks   (Categorical-F1)
-  ragtruth / haloquest / avhbench  ->  evaluate_descriptive_tasks  (Token-F1)
-
-Both methods auto-detect confession format fields (final_pred / repaired_pred)
-and fall back to generic pred / response / output, so the same call works for
-baseline and confession outputs alike.
-
-Usage
------
-# score a folder of outputs (auto-routed by filename):
-python evaluation/eval_unified.py --target_folder outputs/
-
-# score specific files:
-python evaluation/eval_unified.py --target_files outputs/haloquest.jsonl
-
-# GAVIE scoring requires a Zhipu API key in $ZHIPU_API_KEY
-"""
 import os
 import json
-import re
 import csv
 import glob
 import math
 import random
 import string
-import numpy as np
-from tqdm import tqdm
+import sys
+from pathlib import Path
 from collections import Counter
-from sklearn.metrics import f1_score, recall_score, average_precision_score
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from omniconfess.backbone.evalio import parse_judgment, read_records
+from omniconfess.judgment import PROTOCOL
+from omniconfess.replay import benchmark, binary_metrics, load_rows
 
 STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "if", "because", "as", "what",
@@ -41,41 +23,15 @@ STOPWORDS = {
 
 
 class UnifiedEvaluator:
-    def __init__(self, zhipu_key=None):
-        self._zhipu_key = zhipu_key
-        self._client = None
-
-    @property
-    def client(self):
-        if self._client is None and self._zhipu_key:
-            from zhipuai import ZhipuAI
-            self._client = ZhipuAI(api_key=self._zhipu_key)
-        return self._client
-
-    # ---- shared utilities ------------------------------------------------
-
-    def _load_data(self, file_path):
-        data = []
-        with open(file_path, 'r', encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    m = re.search(r'(\{.*\})', line)
-                    if m:
-                        data.append(json.loads(m.group(1)))
-                except Exception:
-                    continue
-        if not data:
-            try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    content = f.read().strip()
-                    if content.startswith('['):
-                        return json.loads(content)
-            except Exception:
-                pass
-        return data
+    def __init__(self, *, pubmed_labels=None, gav="off", gav_model=None):
+        self.pubmed_labels = pubmed_labels
+        self.gav_mode = gav if gav is not None else "off"
+        if self.gav_mode not in ("off", "gpt-4o"):
+            raise ValueError("Unknown GAV mode")
+        if gav_model and self.gav_mode != "gpt-4o":
+            raise ValueError("--gav-model requires --gav gpt-4o")
+        self.gav_model = gav_model
+        self._judge = None
 
     def _get_value(self, item, keys):
         for k in keys:
@@ -90,76 +46,65 @@ class UnifiedEvaluator:
         means = sorted(sum(rng.choices(scores, k=n)) / n for _ in range(n_boot))
         return means[int(alpha / 2 * n_boot)], means[int((1 - alpha / 2) * n_boot)]
 
-    # ---- judgment tasks: CMM / PHD / PubMedQA ----------------------------
-    # PubMedQA has a three-way label set (yes / no / maybe). MAYBE rows are
-    # excluded from the binary metrics; a MAYBE prediction on a yes/no row
-    # is scored as a miss.
     MAYBE = 2
 
     def _parse_yesno_answer(self, text):
-        text = str(text).lower().strip()
-        m = re.search(r'\\boxed\{(.*?)\}', text)
-        if m:
-            ans = m.group(1).strip()
-            if 'maybe' in ans: return self.MAYBE
-            return 1 if 'yes' in ans else 0
-        if 'final answer: maybe' in text: return self.MAYBE
-        if 'final answer: yes'  in text: return 1
-        if 'final answer: no'   in text: return 0
-        first = text.split('.')[0].split(',')[0].split()[0] if text.split() else ''
-        if first == 'maybe': return self.MAYBE
-        if first == 'yes':   return 1
-        if first == 'no':    return 0
-        tail = text[-30:]
-        if 'maybe' in tail: return self.MAYBE
-        if 'yes'   in tail: return 1
-        if 'no'    in tail: return 0
-        return 0
+        return {'yes': 1, 'no': 0, 'maybe': self.MAYBE}.get(parse_judgment(text))
 
     def evaluate_judgment_tasks(self, file_path, save_single=False):
-        data = self._load_data(file_path)
+        data = self._read_predictions(file_path)
         name = os.path.basename(file_path)
         print(f"\n[eval] {name}")
+        revised = "protocol" in (data[0].get("run") or {})
+        pubmed = "pubmedqa" in name.lower() or data[0].get("dataset") == "pubmedqa"
+        if revised:
+            first = data[0]
+            data = list(load_rows(file_path, first["dataset"], first["run"]["arm"],
+                                  self.pubmed_labels).values())
+        elif PROTOCOL in name:
+            raise ValueError("missing run metadata")
+        elif pubmed:
+            _, truth = benchmark("pubmedqa", self.pubmed_labels)
+            if (len(data) != len(truth) or {r["uid"] for r in data} != truth.keys()
+                    or any(r.get("status", "success") != "success" for r in data)):
+                raise ValueError("require all 468 unique, successful PubMedQA UIDs")
+            for r in data:
+                r["gt"] = truth[r["uid"]]
         grouped = {"Overall": {"y_true": [], "y_pred": []}}
-        scored, n_undecidable = [], 0
+        scored = []
 
-        for item in data:
+        for i, item in enumerate(data, 1):
+            where = f"{name} row {i} ({item.get('uid', item.get('id', '-'))})"
             status = str(item.get('status', 'success')).lower()
+            if status != "success":
+                raise ValueError(f"{where}: unsuccessful judgment ({status})")
             gt_val  = self._get_value(item, ['gt', 'answer', 'label', 'ground_truth'])
             pred_raw = self._get_value(item, ['pred', 'response', 'output'])
-            gt_lower = gt_val.lower().strip()
-            if gt_lower in ('yes',) or gt_lower.startswith(('yes.', 'yes,', 'yes ')):
-                gt = 1
-            elif gt_lower in ('no',) or gt_lower.startswith(('no.', 'no,', 'no ')):
-                gt = 0
-            else:
-                gt = self._parse_yesno_answer(gt_val)
+            gt = self._parse_yesno_answer(gt_val)
             pred = self._parse_yesno_answer(pred_raw)
+            if gt is None or pred is None:
+                field = "ground truth" if gt is None else "prediction"
+                raise ValueError(f"{where}: missing or unrecognized {field}")
             group_key = self._get_value(item, ['sub_category', 'task']) or "Default"
-            undecidable = (gt == self.MAYBE)
+            if gt == self.MAYBE:
+                raise ValueError("unresolved truth label; provide a UID mapping for PubMedQA")
             item["eval_metrics"] = {
                 "Ground_Truth": gt, "Prediction": pred,
-                "Is_Correct": 0 if (undecidable or gt != pred) else 1,
+                "Is_Correct": int(gt == pred),
                 "Group": group_key, "Status": status,
-                "Undecidable": int(undecidable),
+                "Undecidable": 0,
             }
             scored.append(item)
-            if status == "success" and not undecidable:
-                pred_bin = (1 - gt) if pred == self.MAYBE else pred
-                grouped["Overall"]["y_true"].append(gt)
-                grouped["Overall"]["y_pred"].append(pred_bin)
-                if group_key not in grouped:
-                    grouped[group_key] = {"y_true": [], "y_pred": []}
-                grouped[group_key]["y_true"].append(gt)
-                grouped[group_key]["y_pred"].append(pred_bin)
-            elif undecidable:
-                n_undecidable += 1
-
-        if n_undecidable:
-            print(f"[eval] {n_undecidable} row(s) excluded: ground truth is 'maybe'.")
+            pred_bin = (1 - gt) if pred == self.MAYBE else pred
+            grouped["Overall"]["y_true"].append(gt)
+            grouped["Overall"]["y_pred"].append(pred_bin)
+            if group_key not in grouped:
+                grouped[group_key] = {"y_true": [], "y_pred": []}
+            grouped[group_key]["y_true"].append(gt)
+            grouped[group_key]["y_pred"].append(pred_bin)
 
         if save_single:
-            out = file_path.rsplit('.', 1)[0] + "_single_scored.jsonl"
+            out = Path(file_path).with_name(Path(file_path).stem + "_single_scored.jsonl")
             with open(out, 'w', encoding='utf-8') as f:
                 for d in scored:
                     f.write(json.dumps(d, ensure_ascii=False) + '\n')
@@ -170,18 +115,15 @@ class UnifiedEvaluator:
             yt, yp = grouped[cat]["y_true"], grouped[cat]["y_pred"]
             if not yt:
                 continue
-            r_yes = recall_score(yt, yp, pos_label=1, zero_division=0)
-            r_no  = recall_score(yt, yp, pos_label=0, zero_division=0)
-            phd   = (2 * r_yes * r_no) / (r_yes + r_no) if (r_yes + r_no) > 0 else 0
+            scores = binary_metrics(("yes" if t else "no", "yes" if y else "no")
+                                    for t, y in zip(yt, yp))
             results.append({
                 "File Name": f"{name} [{cat}]",
-                "Samples": len(yt),
-                "Yes-F1": round(f1_score(yt, yp, zero_division=0) * 100, 2),
-                "PhD-Index": round(phd * 100, 2),
+                "Samples": scores["n"],
+                "Yes-F1": round(scores["Yes-F1"], 2),
+                "PhD-Index": round(scores["Idx"], 2),
             })
         return results
-
-    # ---- descriptive tasks: RAGTruth / HaloQuest / AVHBench --------------
 
     def _compute_token_f1(self, pred, gt):
         def tokens(s):
@@ -196,110 +138,101 @@ class UnifiedEvaluator:
         r = hit / len(g_t)
         return (2 * p * r) / (p + r) if (p + r) > 0 else 0.0
 
-    def _get_gavie_score(self, gt, pred, timeout_sec=25, debug=False):
-        prompt = (
-            f"Reference: {gt}\nModel Prediction: {pred}\n"
-            "Score the prediction (0.0-10.0) on:\n"
-            "1. relevancy: Main event coverage.\n"
-            "2. accuracy: Detail correctness.\n"
-            "Use decimal points for partial correctness (e.g. 7.4). "
-            "Output strictly in this format: relevancy: X.X, accuracy: Y.Y"
-        )
-        import concurrent.futures
-        def _call():
-            judge = os.environ.get("ZHIPU_JUDGE_MODEL", "glm-4")
-            return self.client.chat.completions.create(
-                model=judge,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-            )
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                res = ex.submit(_call).result(timeout=timeout_sec)
-            content = res.choices[0].message.content.lower()
-            if debug:
-                print(f"   [judge]: {content.strip()}")
-            rel = re.search(r'relevancy:\s*(\d+(?:\.\d+)?)', content)
-            acc = re.search(r'accuracy:\s*(\d+(?:\.\d+)?)', content)
-            r = min(float(rel.group(1)), 10.0) if rel else -1.0
-            a = min(float(acc.group(1)), 10.0) if acc else -1.0
-            return r, a
-        except Exception as e:
-            if debug:
-                print(f"   [API error]: {e}")
-            return -1.0, -1.0
+    _read_predictions = staticmethod(read_records)
 
     def evaluate_descriptive_tasks(self, file_path, save_single=False):
-        """Token-F1 (+ optional GAVIE) for RAGTruth, HaloQuest, and AVHBench.
-
-        Confession outputs carry base_pred / repaired_pred; a bootstrap CI and
-        edited-subset delta are reported automatically when base_pred is present.
-        Generic outputs use pred / response / output and report Token-F1 only.
-        """
-        data = self._load_data(file_path)
-        name = os.path.basename(file_path)
-        is_confession = any('base_pred' in r for r in data)
-
+        from dataclasses import asdict
+        from evaluation.gav import GAVJudge, Score, prompt_hash, texts
+        path = Path(file_path)
+        name = path.name
+        data = self._read_predictions(path)
+        seen = set()
+        for row in data:
+            uid = row.get("uid", row.get("id"))
+            if uid is not None and str(uid).strip():
+                if str(uid) in seen:
+                    raise ValueError(f"{name}: duplicate prediction ID")
+                seen.add(str(uid))
+        if self.gav_mode != "off" and self._judge is None:
+            self._judge = GAVJudge(model=self.gav_model)
+        judge = self._judge
         base_f1s, rep_f1s, edited_flags = [], [], []
-        rel_scores, acc_scores = [], []
-        scored = []
+        acc_scores = []
+        actual_models = set()
+        try:
+            from tqdm import tqdm
+        except ImportError:
+            iterator = data
+        else:
+            iterator = tqdm(data, desc=f"Token-F1 / {self.gav_mode} ({name})")
 
-        for idx, item in enumerate(tqdm(data, desc=f"Token-F1 ({name})")):
-            status = str(item.get('status', 'success')).lower()
-            gt = self._get_value(item, ['gt', 'ground_truth', 'answer'])
+        for item in iterator:
+            status = str(item.get("status", "success")).lower()
+            gt, final = texts(item)
+            base = self._get_value(item, ["base_pred"])
+            has_answer = any(item.get(k) is not None for k in
+                             ("final_pred", "repaired_pred", "pred", "response", "output"))
+            valid_row = status == "success" and gt.strip() and has_answer
+            rf = self._compute_token_f1(final, gt) if valid_row else None
+            if rf is not None:
+                rep_f1s.append(rf)
+                if base.strip():
+                    base_f1s.append(self._compute_token_f1(base, gt))
+                    edited_flags.append(bool(item.get("edited", False)))
 
-            if is_confession:
-                base_p = self._get_value(item, ['base_pred'])
-                rep_p  = self._get_value(item, ['repaired_pred', 'final_pred']) or base_p
+            if judge is None:
+                score = Score("off")
+            elif status != "success":
+                score = Score("generation_failed")
             else:
-                base_p = rep_p = self._get_value(
-                    item, ['final_pred', 'repaired_pred', 'pred', 'response', 'output'])
-
-            bf = self._compute_token_f1(base_p, gt)
-            rf = self._compute_token_f1(rep_p,  gt)
-            edited = bool(item.get('edited', False))
-
-            item_rel, item_acc = -1.0, -1.0
-            if self.client:
-                item_rel, item_acc = self._get_gavie_score(gt, rep_p, debug=(idx < 5))
-
+                score = judge.score(gt, final)
+            if score.accuracy is not None:
+                acc_scores.append(score.accuracy)
+                actual_models.add(score.model)
+                if len(actual_models) > 1:
+                    raise RuntimeError("Judge changed within a file. Pin a single model snapshot.")
             item["eval_metrics"] = {
-                "Token-F1": round(rf * 100, 2),
-                "GAVIE-Rel": item_rel,
-                "GAVIE-Acc": item_acc,
+                "Token-F1": round(rf * 100, 2) if rf is not None else None,
+                "GAVIE-Acc": score.accuracy,
                 "Status": status,
             }
-            scored.append(item)
-
-            if status == "success":
-                base_f1s.append(bf)
-                rep_f1s.append(rf)
-                edited_flags.append(edited)
-                if item_rel >= 0:
-                    rel_scores.append(item_rel)
-                    acc_scores.append(item_acc)
+            item["gav"] = dict(asdict(score), mode=self.gav_mode,
+                               requested_model=judge.model if judge else None,
+                               prompt=judge.prompt_id if judge else None,
+                               temperature=judge.temperature if judge else None,
+                               prompt_hash=prompt_hash(judge.template, gt, final) if judge else None)
 
         if save_single:
-            out = file_path.rsplit('.', 1)[0] + "_single_scored.jsonl"
-            with open(out, 'w', encoding='utf-8') as f:
-                for d in scored:
-                    f.write(json.dumps(d, ensure_ascii=False) + '\n')
+            label = "" if judge is None else "_" + self.gav_mode
+            out = path.with_name(f"{path.stem}{label}_single_scored.jsonl")
+            with out.open("w", encoding="utf-8") as stream:
+                for row in data:
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
             print(f"[ok] per-sample results -> {out}")
 
         n = len(rep_f1s)
-        mean_rep  = 100 * sum(rep_f1s)  / n if n else 0.0
-        mean_base = 100 * sum(base_f1s) / n if n else 0.0
+        complete = n == len(data)
+        if not complete:
+            print(f"[incomplete] {name}: {n}/{len(data)} valid Token-F1 rows. Mean unavailable.")
+        mean_rep = 100 * sum(rep_f1s) / n if complete else None
+        mean_base = 100 * sum(base_f1s) / n if complete and len(base_f1s) == n else None
+        valid = len(acc_scores)
         result = {
-            "File Name": name,
-            "Samples":   n,
-            "Token-F1":  round(mean_rep, 2),
-            "GAVIE-Rel": round(float(np.mean(rel_scores)), 2) if rel_scores else 0.0,
-            "GAVIE-Acc": round(float(np.mean(acc_scores)), 2) if acc_scores else 0.0,
+            "File Name": name, "Samples": n,
+            "Token-F1": round(mean_rep, 2) if complete else None,
+            "GAVIE-Acc": math.fsum(acc_scores) / len(data) if valid == len(data) else None,
+            "GAV-Mode": self.gav_mode,
+            "GAV-Requested": judge.model if judge else None,
+            "GAV-Model": next(iter(actual_models), None),
+            "GAV-Prompt": judge.prompt_id if judge else None,
+            "GAV-Total": len(data), "GAV-Valid": valid,
+            "GAV-Missing": len(data) - valid if judge else None,
         }
-
-        if is_confession and n:
+        if judge and valid < len(data):
+            print(f"[incomplete] {name}: {valid}/{len(data)} valid GAV scores. Mean unavailable.")
+        if mean_base is not None:
             delta = mean_rep - mean_base
-            per   = [100 * (r - b) for r, b in zip(rep_f1s, base_f1s)]
+            per = [100 * (r - b) for r, b in zip(rep_f1s, base_f1s)]
             lo, hi = self._bootstrap_ci(per)
             result.update({
                 "base Token-F1": round(mean_base, 2),
@@ -308,67 +241,104 @@ class UnifiedEvaluator:
                 "CI-hi": round(hi, 2),
                 "Edited": sum(edited_flags),
             })
-            # edited-subset delta
             eb = [b for b, e in zip(base_f1s, edited_flags) if e]
-            er = [r for r, e in zip(rep_f1s,  edited_flags) if e]
+            er = [r for r, e in zip(rep_f1s, edited_flags) if e]
             if eb:
                 ed_delta = 100 * sum(er) / len(er) - 100 * sum(eb) / len(eb)
                 lo_ed, hi_ed = self._bootstrap_ci(
                     [100 * (r - b) for r, b in zip(er, eb)])
-                result["Delta-edited"] = round(ed_delta, 2)
-                result["CI-lo-edited"] = round(lo_ed, 2)
-                result["CI-hi-edited"] = round(hi_ed, 2)
-
+                result.update({"Delta-edited": round(ed_delta, 2),
+                               "CI-lo-edited": round(lo_ed, 2), "CI-hi-edited": round(hi_ed, 2)})
         return [result]
 
-    # ---- localization task: span-level AUPRC (eq. 40) --------------------
+    def evaluate_localization_tasks(self, file_path, save_single=False, *, reference=None):
+        """Use a shared reference for a comparison across methods."""
+        from sklearn.metrics import average_precision_score
 
-    def evaluate_localization_tasks(self, file_path, save_single=False):
-        """AUPRC for hallucination span localization.
-
-        Each JSONL row must carry span_scores (list[float]) and span_labels
-        (list[int], 1 = hallucinated).  All spans across every sample are
-        pooled and average precision is computed once over the full ranking.
-        """
-        data = self._load_data(file_path)
+        data = self._read_predictions(file_path)
         name = os.path.basename(file_path)
         all_scores, all_labels = [], []
-        scored = []
+        candidates = {}
 
-        for item in tqdm(data, desc=f"AUPRC ({name})"):
-            scores = item.get("span_scores", [])
-            labels = item.get("span_labels", [])
-            if len(scores) != len(labels) or not scores:
-                item["eval_metrics"] = {"AUPRC": None}
-                scored.append(item)
-                continue
+        def checked_id(value, where):
+            if type(value) not in (str, int) or not str(value).strip():
+                raise ValueError(f"{where}: expected a nonempty string or integer ID")
+            return str(value)
+
+        for i, item in enumerate(data, 1):
+            where = f"{name} row {i}"
+            scores, labels = item.get("span_scores"), item.get("span_labels")
+            if str(item.get("status", "success")).lower() != "success":
+                raise ValueError(f"{where}: unsuccessful localization")
+            if not (isinstance(scores, list) and scores and isinstance(labels, list)
+                    and len(labels) == len(scores)):
+                raise ValueError(f"{where}: expected nonempty aligned span_scores and span_labels")
+            if any(type(s) not in (int, float) or not math.isfinite(s) for s in scores):
+                raise ValueError(f"{where}: expected finite span scores")
+            if any(label not in (0, 1) for label in labels):
+                raise ValueError(f"{where}: expected binary span labels")
+
+            uid = item.get("uid", item.get("id"))
+            ids = item.get("span_ids")
+            if reference is not None and (uid is None or ids is None):
+                raise ValueError(f"{where}: comparison requires uid or id and span_ids")
+            if uid is not None:
+                uid = checked_id(uid, where)
+                if uid in candidates:
+                    raise ValueError(f"{where}: duplicate sample ID {uid}")
+                candidates[uid] = {}
+            if ids is not None:
+                if not isinstance(ids, list) or len(ids) != len(scores):
+                    raise ValueError(f"{where}: misaligned span_ids")
+                spans = {checked_id(k, where): label for k, label in zip(ids, labels)}
+                if len(spans) != len(ids):
+                    raise ValueError(f"{where}: duplicate span ID")
+                if uid is not None:
+                    candidates[uid] = spans
             all_scores.extend(scores)
             all_labels.extend(labels)
             item["eval_metrics"] = {}
-            scored.append(item)
+
+        if reference is not None:
+            if not reference:
+                reference.update(candidates)
+            elif candidates != reference:
+                uid = next(u for u in reference.keys() | candidates.keys()
+                           if candidates.get(u) != reference.get(u))
+                raise ValueError(f"{name}: sample, span IDs or labels differ for {uid}")
 
         if save_single:
-            out = file_path.rsplit('.', 1)[0] + "_single_scored.jsonl"
-            with open(out, 'w', encoding='utf-8') as f:
-                for d in scored:
-                    f.write(json.dumps(d, ensure_ascii=False) + '\n')
+            out = Path(file_path).with_name(Path(file_path).stem + "_single_scored.jsonl")
+            with out.open('w', encoding='utf-8') as f:
+                for row in data:
+                    f.write(json.dumps(row, ensure_ascii=False) + '\n')
             print(f"[ok] per-sample results -> {out}")
 
-        if not all_labels or sum(all_labels) == 0:
+        auprc = None
+        if any(all_labels):
+            auprc = round(average_precision_score(all_labels, all_scores) * 100, 2)
+        else:
             print(f"[warn] {name}: no positive spans found.")
-            return [{"File Name": name, "Samples": len(data), "AUPRC": None}]
+        return [{"File Name": name, "Samples": len(data), "Spans": len(all_labels), "AUPRC": auprc}]
 
-        auprc = average_precision_score(all_labels, all_scores)
-        result = {
-            "File Name": name,
-            "Samples":   len(data),
-            "Spans":     len(all_labels),
-            "AUPRC":     round(auprc * 100, 2),
-        }
-        return [result]
+FREEFORM_HEADERS = [
+    "File Name", "Samples", "Token-F1", "GAVIE-Acc", "GAV-Mode",
+    "GAV-Requested", "GAV-Model", "GAV-Prompt", "GAV-Total", "GAV-Valid", "GAV-Missing",
+    "base Token-F1", "Delta", "CI-lo", "CI-hi", "Edited",
+    "Delta-edited", "CI-lo-edited", "CI-hi-edited",
+]
 
 
-# ---- CLI -----------------------------------------------------------------
+def _freeform_csv(dataset, mode):
+    return Path(f"descriptive_{dataset}_{mode}.csv")
+
+
+def _check_summary(path):
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as fh:
+            existing = next(csv.reader(fh), None)
+        if existing is not None and existing != FREEFORM_HEADERS:
+            raise ValueError(f"{path}: incompatible CSV header. Use a new output directory.")
 
 if __name__ == "__main__":
     import argparse
@@ -378,23 +348,44 @@ if __name__ == "__main__":
                         help="Score every file in this folder (auto-routed by name).")
     parser.add_argument('--target_files', type=str, nargs='+', default=None,
                         help="Score one or more specific files.")
+    parser.add_argument("--pubmed_labels", help="Eight PubMedQA UID decisions for the 468-item protocol")
+    parser.add_argument("--gav", choices=("off", "gpt-4o"), default="off",
+                        help="Score factual accuracy with GPT-4o and the Figure 9 prompt.")
+    parser.add_argument("--gav-model", help="Pin a GPT-4o snapshot, e.g. gpt-4o-2024-08-06")
+    parser.add_argument("--freeform-dataset", choices=("ragtruth", "haloquest", "avhbench"),
+                        help="Explicit dataset for free-form files without a dataset in their name.")
+    parser.add_argument("--localization", action="store_true", help="Score explicit span files as one comparison")
     args = parser.parse_args()
+    if args.localization and (not args.target_files or args.freeform_dataset or args.gav != "off"):
+        parser.error("--localization requires --target_files without --freeform-dataset or --gav gpt-4o")
+    if args.gav_model and args.gav != "gpt-4o":
+        parser.error("--gav-model requires --gav gpt-4o")
+    if args.freeform_dataset and not args.target_files:
+        parser.error("--freeform-dataset requires explicit --target_files")
 
     if not args.target_folder and not args.target_files:
         parser.error("provide --target_folder or --target_files")
 
-    evaluator = UnifiedEvaluator(zhipu_key=os.environ.get("ZHIPU_API_KEY"))
+    evaluator = UnifiedEvaluator(gav=args.gav, gav_model=args.gav_model,
+                                 pubmed_labels=args.pubmed_labels)
 
     files = (args.target_files or
              glob.glob(os.path.join(args.target_folder, "*.json*")))
 
     all_reports: dict = {}
+    incomplete = False
+    freeform_count = 0
 
+    jobs = []
     for f in files:
-        if "_scored" in f:
+        if "_scored" in Path(f).stem and not args.target_files:
             continue
         n = os.path.basename(f).lower()
-        if   any(k in n for k in ("cmm",)):       mode, cat = "judgement", "cmm"
+        if args.localization:
+            mode, cat = "localization", "localization"
+        elif args.freeform_dataset:
+            mode, cat = "descriptive", args.freeform_dataset
+        elif any(k in n for k in ("cmm",)):       mode, cat = "judgement", "cmm"
         elif any(k in n for k in ("phd",)):        mode, cat = "judgement", "phd"
         elif any(k in n for k in ("pubmedqa",)):   mode, cat = "judgement", "pubmedqa"
         elif any(k in n for k in ("ragtruth",)):   mode, cat = "descriptive", "ragtruth"
@@ -403,34 +394,48 @@ if __name__ == "__main__":
         elif any(k in n for k in ("local", "span", "auprc")):
                                                    mode, cat = "localization", "localization"
         else:
+            if args.target_files:
+                parser.error(f"Unknown input {n}. Specify the dataset in the filename or use --freeform-dataset or --localization.")
             continue
 
+        jobs.append((mode, cat, f))
+
+    for cat in sorted({cat for mode, cat, _ in jobs if mode == "descriptive"}):
+        _check_summary(_freeform_csv(cat, args.gav))
+
+    span_reference = {} if sum(mode == "localization" for mode, _, _ in jobs) > 1 else None
+    for mode, cat, f in jobs:
         key = (mode, cat)
         all_reports.setdefault(key, [])
-        try:
-            if mode == "judgement":
-                rows = evaluator.evaluate_judgment_tasks(f, save_single=True)
-            elif mode == "localization":
-                rows = evaluator.evaluate_localization_tasks(f, save_single=True)
-            else:
-                rows = evaluator.evaluate_descriptive_tasks(f, save_single=True)
-            all_reports[key].extend(rows)
-        except Exception as e:
-            print(f"[error] {f}: {e}")
+        if mode == "judgement":
+            rows = evaluator.evaluate_judgment_tasks(f, save_single=True)
+        elif mode == "localization":
+            rows = evaluator.evaluate_localization_tasks(f, save_single=True, reference=span_reference)
+        else:
+            rows = evaluator.evaluate_descriptive_tasks(f, save_single=True)
+            freeform_count += 1
+            incomplete |= rows[0]["Token-F1"] is None or bool(rows[0]["GAV-Missing"])
+        all_reports[key].extend(rows)
 
     for (mode, cat), rows in all_reports.items():
         if not rows:
             continue
-        fname = f"{mode}_{cat}.csv"
+        fname = _freeform_csv(cat, args.gav) if mode == "descriptive" else f"{mode}_{cat}.csv"
         if mode == "judgement":
             headers = ["File Name", "Samples", "Yes-F1", "PhD-Index"]
+        elif mode == "descriptive":
+            _check_summary(fname)
+            headers = FREEFORM_HEADERS
         else:
-            # write all keys present across rows
             headers = list(dict.fromkeys(k for r in rows for k in r))
-        with open(fname, 'a', newline='') as fh:
+        with open(fname, 'a', newline='', encoding='utf-8') as fh:
             w = csv.DictWriter(fh, fieldnames=headers, extrasaction='ignore')
             if fh.tell() == 0:
                 w.writeheader()
             w.writerows(rows)
         print(f"[ok] {fname}")
 
+    if args.gav != "off" and not freeform_count:
+        parser.error("No free-form prediction files found")
+    if incomplete:
+        raise SystemExit(2)

@@ -1,47 +1,23 @@
 #!/usr/bin/env python3
-"""download_media.py — download media files for OmniHalluBench datasets.
-
-Each dataset's media files are fetched from the original source repositories.
-Downloaded files are placed under OmniHalluBench/<ds>/media/ to match the
-paths in the annotation files.
-
-Usage
------
-# Download all datasets
-python scripts/download_media.py --dataset all
-
-# Download a single dataset
-python scripts/download_media.py --dataset haloquest
-
-# Download to a custom root
-python scripts/download_media.py --dataset phd --data_root /data/OmniHalluBench
-"""
+"""Check annotations and print media download instructions."""
 import argparse
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = REPO_ROOT / "OmniHalluBench"
 
-# ---------------------------------------------------------------------------
-# Per-dataset download instructions
-# ---------------------------------------------------------------------------
 DATASETS = {
     "phd": {
-        "description": "PHD — Passage-level Hallucination Detection (EMNLP 2023)",
-        "paper":  "https://arxiv.org/abs/2310.06498",
-        "source": "https://github.com/maybenotime/PHD",
+        "description": "PhD — Visual Hallucination Evaluation (Liu et al., CVPR 2025)",
+        "paper":  "https://arxiv.org/abs/2403.11116",
+        "source": "https://huggingface.co/datasets/AIMClab-RUC/PhD",
         "media_type": "images",
         "instructions": """
-PHD does not provide a bulk media download script. Please:
-  1. Visit https://github.com/maybenotime/PHD and follow the data download
-     instructions in that repository.
-  2. Place the downloaded images under:
-       OmniHalluBench/phd/media/
-  3. Image paths in annotations/phd.json use the prefix media/images/.
+Use the 906 questions in the bundled annotations/phd.json (277 sec, 629 icc).
+Match each media.image field to its original COCO 2014 validation image.
+Place the 625 distinct images under the PhD data directory at:
+  media/images/val2014/COCO_val2014_*.jpg
 """,
     },
     "cmm": {
@@ -160,7 +136,6 @@ def main():
     for ds in datasets:
         check_annotations(ds, args.data_root)
         print_instructions(ds, args.data_root)
-
 
 if __name__ == "__main__":
     main()

@@ -1,52 +1,46 @@
 # Evaluation
 
-All six benchmarks are scored through a single script: `eval_unified.py`.
+Run from the repository root. Use one file per run and include the dataset name in the filename. Provide `uid`, `gt` and `pred`. Generation also accepts `final_pred`.
 
-## Metrics
+## Judgment
 
-| Task type | Datasets | Metric |
-|---|---|---|
-| Judgment | PHD, CMM, PubMedQA | Yes-F1 (eq. 36), PhD-Index (eq. 37) |
-| Free-form | RAGTruth, HaloQuest, AVHBench | Token-F1 (eq. 38), GAVIE-Acc (eq. 39) |
-| Localization | span-annotated outputs | AUPRC (eq. 40) |
-
-**Yes-F1** is the standard binary F1 on the positive (yes) class. **PhD-Index** is the harmonic mean of yes-recall and no-recall. **Token-F1** is content-word F1 against a 38-word stoplist (no/not are retained). **GAVIE-Acc** is LLM-judged factual accuracy on a 0–10 scale (requires `ZHIPU_API_KEY`). **AUPRC** is the average precision over candidate spans ranked by predicted hallucination risk, pooled across all samples.
-
-PubMedQA has a three-way label set (yes / no / maybe). Rows whose ground truth is maybe are excluded from the binary metrics; a maybe prediction on a yes/no row is scored as a miss.
-
-## Running the scorer
-
-The dataset type is inferred from the filename. Files must contain one of `phd`, `cmm`, `pubmedqa`, `ragtruth`, `halo`, or `avh` as a substring.
+Yes-F1 and Idx follow Eqs. 38–39. Maybe predictions count as errors. To score all 468 PubMedQA items, pass the [mapping for the eight Maybe labels](pubmedqa_candidate_labels.json) via `--pubmed_labels`.
 
 ```bash
-# Score a single file
-python evaluation/eval_unified.py --target_files outputs/omniconfess_phd/phd.jsonl
-
-# Score all files in a folder
-python evaluation/eval_unified.py --target_folder outputs/omniconfess_haloquest/
+labels=evaluation/pubmedqa_candidate_labels.json
+python evaluation/eval_unified.py --pubmed_labels "$labels" \
+  --target_files outputs/omniconfess_pubmedqa/pubmedqa_confess_binary-gamma-v1_gamma.jsonl
 ```
 
-Per-sample results are written beside the input file as `*_single_scored.jsonl`. Aggregate results are appended to a CSV in the current directory (`judgement_<ds>.csv` or `descriptive_<ds>.csv`).
+Correction requires `γ < −1.6` and `E < 0` by default. Replay averages three complete runs, one per task, before rounding. Use a new CSV path.
 
-## Confession format
-
-OmniConfess outputs for HaloQuest and AVHBench carry `base_pred` and `repaired_pred` fields. The scorer detects this automatically and reports:
-
-- Token-F1 for both base and repaired predictions
-- Delta with a 95% bootstrap CI (2000 resamples)
-- Edited-subset delta (rows where `edited: true`)
-
-No special flag is needed — the same command works for both baseline and confession outputs.
-
-## GAVIE scoring (optional)
-
-Set `ZHIPU_API_KEY` to enable GAVIE-Rel and GAVIE-Acc scores for free-form tasks. The judge model defaults to `glm-4` and can be overridden with `ZHIPU_JUDGE_MODEL`. Token-F1 is unaffected if the key is absent.
-
-## Dependencies
-
+```bash
+python run_confess.py cmm --decision reference --prompt_version v0
+python evaluation/tau_search.py --input_dir outputs --pubmed_labels "$labels" \
+  --cmm_reference outputs/omniconfess_cmm/cmm_confess_binary-gamma-v1_reference.jsonl \
+  --out sensitivity.csv
 ```
-numpy
-scikit-learn
-tqdm
-zhipuai      # optional — only for GAVIE scoring
+
+CMM uses v0 for the independent reference and the initial v1 judgment for the matched control. Run `python evaluation/tau_search.py --dry_run` to list the five thresholds.
+
+Full scores include the tuning subsets (Appendix L). Early prompt analyses covered CMM, PhD and the original Yes/No subset of PubMedQA.
+
+## Generation
+
+Merge shards before scoring. HaloQuest skips and logs missing images. Token-F1 scores empty token lists as zero.
+
+```bash
+python evaluation/eval_unified.py --target_files outputs/omniconfess_ragtruth/ragtruth_confess_freeform_v1.jsonl
 ```
+
+GAV is off by default. `--gav gpt-4o` uses `OPENAI_API_KEY` to send predictions and references to OpenAI. Charges may apply. Pin a snapshot with `--gav-model`.
+
+Use `python evaluation/gav_report.py macro --help` for dataset averages or replace `macro` with `paired` for per-UID comparisons. Paired runs require identical UIDs and judge settings.
+
+## Localization
+
+```bash
+python evaluation/eval_unified.py --localization --target_files A.jsonl B.jsonl
+```
+
+Average precision pools `span_scores` and `span_labels`. Comparisons require matching `uid` or `id` and `span_ids`.

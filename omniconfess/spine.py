@@ -1,87 +1,22 @@
-# -*- coding: utf-8 -*-
-"""three_stage.py -- the shared three-stage counterfactual-confession spine.
-
-phd (cf_confess_phd.py) and cmm (cf_confess_cmm.py) used to carry byte-identical
-copies of the decision-point detection, the Stage-2 masked-view teacher-force,
-and the Stage-3 hard-force + record-assembly boilerplate, differing only in the
-counterfactual channels they ablate and the Stage-3 decision math. That skeleton
-lives here now as ONE LogitsProcessor base class; each dataset subclasses it and
-implements only the two hooks that carry its per-dataset essence:
-
-    confess(prefix_ids) -> dict         # Stage 2: the counterfactual forwards
-    decide(sig)         -> (tok, dict)  # Stage 3: the decision + its record
-
-The three stages (unchanged semantics):
-
-  Stage 1  Generate   the surrounding greedy generate() loop (NOT in this class).
-  Stage 2  Confess     at the decision token, teacher-force the counterfactual
-                      view(s) on the same prefix. This runs ONCE PER SAMPLE, at
-                      the single decision token, and is UNCONDITIONAL -- every
-                      sample that reaches a decision token confesses, even when
-                      the confession will not change the committed answer. That
-                      is the point of confession: bind the emitted token to the
-                      evidence channels regardless of whether the decision moves.
-  Stage 3  Decide      the subclass maps the full-view signal + the confession
-                      signal to a forced token; the base class hard-forces it
-                      (scores[:] = -inf; scores[forced] = 0) and assembles the
-                      record.
-
-The decision-point test is identical to the historical inlined copies:
-    len(gen) == 0  and greedy argmax in {YES, NO}     (bare immediate answer)
-    or the generated tail ends with `\\boxed{` / `\\boxed{{`.
-"""
 import torch
 from transformers import LogitsProcessor
 
-# Qwen2.5-Omni decision-token ids (shared by phd and cmm).
-YES_ID, NO_ID = 9454, 2753
-
 
 class ThreeStageConfessProcessor(LogitsProcessor):
-    """Base class: owns Stage-1 decision detection + Stage-3 force/record.
-
-    Subclasses provide the per-dataset counterfactual views and math via two
-    hooks. The base class guarantees:
-      * intervention fires at most ONCE (self.used), at the decision token;
-      * Stage 2 (confess) is called UNCONDITIONALLY at that token;
-      * Stage 3 (decide) returns the forced token, which is then hard-forced;
-      * the subclass-supplied record dict is stored verbatim on self.record.
-
-    Hooks
-    -----
-    confess(prefix_ids) -> dict
-        Stage 2. `prefix_ids` is the list of already-generated token ids (the
-        greedy prefix up to but excluding the decision token). Returns a dict of
-        counterfactual-channel readouts (subclass-defined keys). Called once,
-        for every sample that reaches the decision token.
-
-    decide(full_view, confess_signal) -> (forced_token_id, record_dict)
-        Stage 3. `full_view` is a dict {am, ly_full, ln_full, margin_full}
-        computed by the base class from the full-view logits; `confess_signal`
-        is exactly what confess() returned. Returns the token id to force and
-        the record dict to attach (the base class adds nothing to it -- the
-        subclass owns key order so the JSONL stays byte-comparable).
-    """
-
     def __init__(self, tokenizer, prompt_len):
         self.tokenizer = tokenizer
         self.prompt_len = prompt_len
         self.used = False
         self.record = None
 
-    # ---- Stage 2 / Stage 3 hooks (subclass must implement) ----------------
     def confess(self, prefix_ids):
         raise NotImplementedError
 
     def decide(self, full_view, confess_signal):
         raise NotImplementedError
 
-    # ---- Stage 1 decision detection + Stage 3 force (shared) --------------
     def _at_decision(self, gen, am):
-        if len(gen) == 0:
-            return am in (YES_ID, NO_ID)            # bare immediate answer
-        tail = self.tokenizer.decode(gen[-4:])
-        return tail.endswith('\\boxed{') or tail.endswith('\\boxed{{')
+        raise NotImplementedError
 
     @torch.inference_mode()
     def __call__(self, input_ids, scores):
@@ -94,19 +29,16 @@ class ThreeStageConfessProcessor(LogitsProcessor):
         if not self._at_decision(gen, am):
             return scores
 
-        # Full-view decision-token signal.
         lp = torch.log_softmax(logits, dim=-1)
-        ly_full, ln_full = lp[YES_ID].item(), lp[NO_ID].item()
+        ly_full, ln_full = (lp[t].item() for t in self.class_ids)
         full_view = dict(am=am, ly_full=ly_full, ln_full=ln_full,
                          margin_full=ly_full - ln_full, dec_index=len(gen))
 
-        # Stage 2 (Confess): UNCONDITIONAL for every decision-point sample.
         confess_signal = self.confess(gen)
 
-        # Stage 3 (Decide): subclass maps signals -> forced token + record.
         forced, record = self.decide(full_view, confess_signal)
         scores[0][:] = float('-inf')
-        scores[0][forced] = 0.0                     # hard-force the token
+        scores[0][forced] = 0.0
 
         self.used = True
         self.record = record
@@ -115,12 +47,6 @@ class ThreeStageConfessProcessor(LogitsProcessor):
 
 @torch.inference_mode()
 def teacher_force_lp(model, clean_view, prefix_ids, token_ids):
-    """Teacher-force `clean_view` (a prepared thinker input dict) extended by
-    `prefix_ids`, and return the last-position log-probs for each id in
-    `token_ids` as a list, in order.
-
-    This is the single copy of the masked/counterfactual-view forward that phd
-    and cmm both used inline (same key set, same float()/log_softmax path)."""
     ids = torch.cat([clean_view['input_ids'][0],
                      torch.tensor(prefix_ids, dtype=torch.long,
                                   device=clean_view['input_ids'].device)],
@@ -137,33 +63,85 @@ def teacher_force_lp(model, clean_view, prefix_ids, token_ids):
     return [lp[t].item() for t in token_ids]
 
 
+def _greedy_ids(model, tokenizer, view, max_new_tokens):
+    prompt = view["input_ids"]
+    if prompt.shape[0] != 1 or prompt.shape[1] == 0:
+        raise ValueError("Expected one nonempty prompt")
+    output = model.thinker.generate(
+        **view, max_new_tokens=max_new_tokens, do_sample=False, num_beams=1,
+        num_return_sequences=1, repetition_penalty=1.0,
+        pad_token_id=tokenizer.eos_token_id, return_dict_in_generate=False,
+    )
+    ids = output[0, prompt.shape[1]:].tolist()
+    generated = len(ids)
+    eos = getattr(model.thinker.generation_config, "eos_token_id", None)
+    stops = set(eos if isinstance(eos, (list, tuple)) else [eos])
+    stops.add(tokenizer.eos_token_id)
+    if ids and ids[-1] in stops:
+        ids.pop()
+    if set(ids).intersection(tokenizer.all_special_ids):
+        raise ValueError("Unexpected special token inside the answer")
+    return ids, generated
+
+
 @torch.inference_mode()
-def teacher_force_seq_lp(model, clean_view, gen_ids):
-    """Teacher-force the WHOLE answer sequence `gen_ids` appended to a prepared
-    view, and return per-token log-probs (one float per generated token).
+def greedy_anchor(model, tokenizer, clean_view, max_new_tokens):
+    """Freeze a greedy answer and its strongest alternative at every position."""
+    token_pairs, score_pairs = [], []
 
-    This is the sequence-level analogue of `teacher_force_lp`: where that reads
-    a single decision position (the YES/NO token), this reads every answer token
-    under a given view. It is the shared Stage-2 primitive for the FREEFORM
-    spine (three_stage_freeform.py): running it under the full-image view and
-    the no-image view and subtracting gives delta_img_tok per answer token
-    (lp_full - lp_noimg), the confession signal for free-text generation.
+    def capture(module, inputs, output):
+        logits = output.logits[0, -1].float()
+        chosen = logits.argmax().view(1)
+        lp = torch.log_softmax(logits, dim=-1)
+        selected = lp.gather(0, chosen)
+        lp.scatter_(0, chosen, float("-inf"))
+        other = lp.argmax().view(1)
+        token_pairs.append(torch.cat((chosen, other)))
+        score_pairs.append(torch.cat((selected, lp.gather(0, other))))
 
-    The binary-classification spine is untouched -- this is purely additive and
-    reuses the same media-key set / float()/log_softmax path as the two-class
-    teacher force above."""
-    dev = clean_view['input_ids'].device
-    gen_ids = gen_ids.to(dev)
-    input_len = clean_view['input_ids'].shape[1]
-    ids = torch.cat([clean_view['input_ids'], gen_ids.unsqueeze(0)], dim=1)
-    kw = dict(input_ids=ids, attention_mask=torch.ones_like(ids))
-    for k in ('pixel_values_images', 'pixel_values', 'image_grid_thw',
-              'pixel_values_videos', 'video_grid_thw',
-              'video_second_per_grid', 'input_features',
-              'feature_attention_mask'):
-        if k in clean_view:
-            kw[k] = clean_view[k]
-    logits = model.thinker(**kw, use_cache=False).logits[0].float()
-    lsm = torch.log_softmax(logits, dim=-1)
-    pos = torch.arange(input_len - 1, ids.shape[1] - 1, device=lsm.device)
-    return lsm[pos, gen_ids.to(lsm.device)].cpu().tolist()
+    handle = model.thinker.register_forward_hook(capture)
+    try:
+        ids, generated = _greedy_ids(model, tokenizer, clean_view, max_new_tokens)
+    finally:
+        handle.remove()
+
+    n = len(ids)
+    if not n or len(token_pairs) != generated:
+        raise ValueError("Expected one raw logit vector per step and a nonempty answer")
+    greedy, alt_ids = torch.stack(token_pairs[:n], dim=1).tolist()
+    if ids != greedy:
+        raise ValueError("Generated answer differs from raw greedy decoding")
+    lp, alt_lp = torch.stack(score_pairs[:n], dim=1).tolist()
+    return dict(ids=ids, alt_ids=alt_ids, lp=lp, alt_lp=alt_lp, generated_tokens=generated)
+
+
+@torch.inference_mode()
+def teacher_force_pairs(model, clean_view, ids, alt_ids):
+    """Score both frozen token sequences under the original answer prefixes."""
+    if not ids or len(ids) != len(alt_ids) or any(i == j for i, j in zip(ids, alt_ids)):
+        raise ValueError("Expected distinct candidate and alternative IDs per position")
+    prompt = clean_view["input_ids"]
+    if prompt.shape[0] != 1 or prompt.shape[1] == 0:
+        raise ValueError("Expected one nonempty prompt")
+    prefix = prompt.new_tensor([ids[:-1]])
+    view = dict(clean_view)
+    view["input_ids"] = torch.cat((prompt, prefix), dim=1)
+    mask = view.get("attention_mask")
+    if mask is not None:
+        view["attention_mask"] = torch.cat((mask, mask.new_ones(prefix.shape)), dim=1)
+    logits = model.thinker(**view, use_cache=False).logits[0, prompt.shape[1] - 1:]
+    if logits.shape[0] != len(ids):
+        raise ValueError("Rescoring positions do not match the frozen candidate")
+    targets = torch.tensor([ids, alt_ids], device=logits.device, dtype=torch.long).t()
+    pairs = torch.cat([
+        torch.log_softmax(block.float(), dim=-1).gather(1, tokens)
+        for block, tokens in zip(logits.split(64), targets.split(64))
+    ])
+    lp, alt_lp = pairs.t().tolist()
+    return lp, alt_lp
+
+
+@torch.inference_mode()
+def greedy_replacement(model, tokenizer, clean_view, max_new_tokens):
+    ids, generated = _greedy_ids(model, tokenizer, clean_view, max_new_tokens)
+    return tokenizer.decode(ids, clean_up_tokenization_spaces=False), generated

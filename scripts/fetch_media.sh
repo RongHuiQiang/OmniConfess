@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Download the OmniHalluBench media files (images / videos / audio) and unpack
-# them into place, so that every relative path in the annotation JSONs resolves
-# with no --data_root flag.
-#
-#   bash scripts/fetch_media.sh              # all four multimodal subsets, 3.24 GB
-#   bash scripts/fetch_media.sh cmm phd      # only the subsets you need
-#
-# Reproducing the main table does NOT need any of this: the aggregator recomputes
-# every number from the generations already committed under results_shipped/.
-# Media are only required to re-run generation, which needs model weights anyway.
-#
-# While the repository is private, anonymous download will not work. Either
-# authenticate the GitHub CLI once (`gh auth login`) or export a token with repo
-# read scope (`export GITHUB_TOKEN=ghp_...`); the script uses whichever it finds.
 set -euo pipefail
 
 REPO="RongHuiQiang/OmniConfess"
@@ -26,8 +12,6 @@ ALL_SUBSETS=(cmm avhbench haloquest phd)
 SUBSETS=("$@")
 if [ ${#SUBSETS[@]} -eq 0 ]; then SUBSETS=("${ALL_SUBSETS[@]}"); fi
 
-# sha256 of each tarball, so a truncated download fails loudly instead of
-# unpacking a partial subset.
 sha_for() {
   case "$1" in
     cmm)       echo ffd16a73dadb2283f091e440dbc9bde458a8ebceca47fcd1b1f8495708e65e8d ;;
@@ -38,7 +22,6 @@ sha_for() {
   esac
 }
 
-# expected media file count per subset, checked after extraction
 count_for() {
   case "$1" in
     cmm)       echo 1320 ;;
@@ -49,7 +32,7 @@ count_for() {
   esac
 }
 
-download() {  # $1 = asset name, $2 = output path
+download() {
   local name="$1" out="$2"
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     gh release download "$TAG" -R "$REPO" -p "$name" -O "$out" --clobber
@@ -102,5 +85,5 @@ re-download; delete that directory to reclaim the space.
 
 Two HaloQuest images are absent upstream and are therefore not in the tarball
 (3_2718_4502888288_e4860b29c3_o.jpg, 4_3256_2789033013_c2f79a2bec_o.jpg). The
-3 affected rows out of 365 are documented in KNOWN_ISSUES.md.
+three affected rows are skipped and logged during HaloQuest inference.
 EOF

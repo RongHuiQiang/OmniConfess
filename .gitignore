@@ -26,19 +26,12 @@ CLAUDE.md
 .claude-code/
 .claude.json
 
-# media downloaded by scripts/fetch_media.sh: the tarball cache, and the media
-# themselves, which ship as release assets rather than as git objects
 .media_cache/
+OmniHalluBench/*/media/
 OmniHalluBench/*/reorg_raw_files/
 OmniHalluBench/*/videos/
 OmniHalluBench/*/images/
 
-# accidental shell-unexpanded dir + scratch
-$WD/
-scratch_smoke/
-
-# research / experiment / legacy directories — not part of the published pipeline
-OmniConfess/
 ablation/
 experiments/
 probes/
@@ -49,7 +42,6 @@ results/
 PAPER_CODE_CORRESPONDENCE.md
 EFFICIENCY_MECHANISMS.md
 KNOWN_ISSUES.md
-evaluation/eval_unified_legacy.py
 configs/
-scripts/aggregate_fullset.py
-scripts/tokenf1_fullset.py
+$WD/
+scratch_smoke/
