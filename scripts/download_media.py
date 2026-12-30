@@ -67,11 +67,6 @@ Please follow the download instructions at:
 
 Place the downloaded images under:
   OmniHalluBench/haloquest/media/images/
-
-Note: 3 images from Flickr are missing from the original release:
-  media/images/3_2718_4502888288_e4860b29c3_o.jpg  (2 samples)
-  media/images/4_3256_2789033013_c2f79a2bec_o.jpg  (1 sample)
-These 3 samples will be skipped during evaluation.
 """,
     },
     "avhbench": {
