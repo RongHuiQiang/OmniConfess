@@ -10,7 +10,10 @@ python scripts/download_media.py --dataset all
 
 Replace `all` with a dataset name such as `haloquest` for individual instructions.
 For a separate [Hugging Face](https://huggingface.co/datasets/Eric1231/OmniGroundBench) copy, use
-`hf download Eric1231/OmniGroundBench --repo-type dataset --local-dir OmniHalluBench`.
+`hf download Eric1231/OmniGroundBench --repo-type dataset --local-dir ../OmniGroundBench`.
+
+PubMedQA retains the original `label` for every item. The eight `maybe` items also carry
+an `evaluation_label` for binary scoring (five `yes` and three `no`).
 
 | Dataset | Samples | Paper | Source | License |
 |---|---:|---|---|---|

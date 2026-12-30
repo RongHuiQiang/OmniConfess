@@ -4,15 +4,15 @@ import random
 from collections import Counter
 from pathlib import Path
 
-from .judgment import (CHANNELS, GRID, PROTOCOL, TAU, decide, relevant_channel,
-                       prompts, validate_prediction)
+from omniconfess.judgment import (CHANNELS, GRID, PROTOCOL, TAU, decide, prompts,
+                                  relevant_channel, validate_prediction)
 
 ROOT = Path(__file__).resolve().parents[1]
 SIZES = {"phd": (608, 298), "cmm": (301, 420), "pubmedqa": (409, 59)}
 FACET = {"overrely_audio_ignore_visual": "video", "overrely_visual_ignore_audio": "audio"}
 
 
-def benchmark(ds, pubmed_labels=None):
+def benchmark(ds):
     path = ROOT / "OmniHalluBench" / ds / "annotations" / (ds + ".json")
     items = json.loads(path.read_text(encoding="utf-8"))
     examples = {r["uid"]: r for r in items}
@@ -20,20 +20,20 @@ def benchmark(ds, pubmed_labels=None):
         raise ValueError("duplicate benchmark UID")
     truth = {uid: r["label"] for uid, r in examples.items()}
     if ds == "pubmedqa":
-        if not pubmed_labels:
-            raise ValueError("provide --pubmed_labels with the eight UID decisions")
-        mapping = json.loads(Path(pubmed_labels).read_text(encoding="utf-8"))
-        if set(mapping) != {u for u, label in truth.items() if label == "maybe"}:
-            raise ValueError("map exactly the eight Maybe UIDs and no others")
-        truth.update(mapping)
+        maybe = {uid for uid, label in truth.items() if label == "maybe"}
+        overrides = {uid: row["evaluation_label"] for uid, row in examples.items()
+                     if "evaluation_label" in row}
+        if len(maybe) != 8 or overrides.keys() != maybe:
+            raise ValueError("PubMedQA requires evaluation_label on exactly the eight Maybe items")
+        truth.update(overrides)
     pos, neg = SIZES[ds]
     if Counter(truth.values()) != {"yes": pos, "no": neg}:
         raise ValueError(f"{ds}: wrong labels or distribution for this protocol")
     return examples, truth
 
 
-def load_rows(path, ds, arm="gamma", pubmed_labels=None):
-    examples, truth = benchmark(ds, pubmed_labels)
+def load_rows(path, ds, arm="gamma"):
+    examples, truth = benchmark(ds)
     results = {}
     config = None
     with open(path, encoding="utf-8") as stream:
@@ -144,7 +144,7 @@ def run_grid(args):
             if len(matches) != 1:
                 raise ValueError(f"{ds}: expected one full method run in {directory}, got {len(matches)}")
             path = matches[0]
-        rows = load_rows(path, ds, pubmed_labels=args.pubmed_labels)
+        rows = load_rows(path, ds)
         run = next(iter(rows.values()))["run"]
         # Audio rate applies to CMM only. Its two arms are checked in compare_cmm.
         configs.append({k: v for k, v in run.items() if k != "audio_rate"})

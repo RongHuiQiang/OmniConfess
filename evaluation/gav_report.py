@@ -9,7 +9,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from evaluation.eval_unified import UnifiedEvaluator
+from omniconfess.backbone.evalio import read_records
+from evaluation.eval_unified import token_f1
 from evaluation.gav import GAVJudge, MODEL, parse_accuracy, prompt_hash, texts
 
 DATASETS = {"ragtruth": 435, "haloquest": 365, "avhbench": 645}
@@ -28,8 +29,7 @@ def load_scores(dataset, path):
     scores = {}
     protocols = set()
     missing = None
-    evaluator = UnifiedEvaluator(gav="off")
-    for i, row in enumerate(evaluator._read_predictions(path), 1):
+    for i, row in enumerate(read_records(path), 1):
         if dataset == "haloquest":
             skipped = (row.get("run") or {}).get("missing_image_uids", [])
             if missing is None:
@@ -57,7 +57,7 @@ def load_scores(dataset, path):
                 or row.get("eval_metrics", {}).get("GAVIE-Acc") != acc):
             raise ValueError(f"{path} record {i}: inconsistent, missing or incompatible GAV score")
         protocols.add((model, judge["prompt"], judge["temperature"]))
-        scores[uid] = (Decimal(str(acc)), 100 * evaluator._compute_token_f1(pred, gt))
+        scores[uid] = (Decimal(str(acc)), 100 * token_f1(pred, gt))
     expected = refs.keys() - set(missing or [])
     if scores.keys() != expected:
         raise ValueError(f"{path}: require all {len(expected)} UIDs, found {len(scores)}")

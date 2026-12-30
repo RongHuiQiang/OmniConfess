@@ -12,7 +12,7 @@ from collections import Counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from omniconfess.backbone.evalio import parse_judgment, read_records
 from omniconfess.judgment import PROTOCOL
-from omniconfess.replay import benchmark, binary_metrics, load_rows
+from evaluation.replay import benchmark, binary_metrics, load_rows
 
 STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "if", "because", "as", "what",
@@ -22,9 +22,23 @@ STOPWORDS = {
 }
 
 
+def token_f1(pred, gt):
+    """Compute normalized token overlap on a scale from 0 to 1."""
+    def tokens(s):
+        s = str(s).lower().translate(str.maketrans('', '', string.punctuation))
+        return [w for w in s.split() if w not in STOPWORDS and w.strip()]
+    p_t, g_t = tokens(pred), tokens(gt)
+    if not p_t or not g_t:
+        return 0.0
+    common = Counter(p_t) & Counter(g_t)
+    hit = sum(common.values())
+    p = hit / len(p_t)
+    r = hit / len(g_t)
+    return (2 * p * r) / (p + r) if (p + r) > 0 else 0.0
+
+
 class UnifiedEvaluator:
-    def __init__(self, *, pubmed_labels=None, gav="off", gav_model=None):
-        self.pubmed_labels = pubmed_labels
+    def __init__(self, *, gav="off", gav_model=None):
         self.gav_mode = gav if gav is not None else "off"
         if self.gav_mode not in ("off", "gpt-4o"):
             raise ValueError("Unknown GAV mode")
@@ -52,19 +66,18 @@ class UnifiedEvaluator:
         return {'yes': 1, 'no': 0, 'maybe': self.MAYBE}.get(parse_judgment(text))
 
     def evaluate_judgment_tasks(self, file_path, save_single=False):
-        data = self._read_predictions(file_path)
+        data = read_records(file_path)
         name = os.path.basename(file_path)
         print(f"\n[eval] {name}")
         revised = "protocol" in (data[0].get("run") or {})
         pubmed = "pubmedqa" in name.lower() or data[0].get("dataset") == "pubmedqa"
         if revised:
             first = data[0]
-            data = list(load_rows(file_path, first["dataset"], first["run"]["arm"],
-                                  self.pubmed_labels).values())
+            data = list(load_rows(file_path, first["dataset"], first["run"]["arm"]).values())
         elif PROTOCOL in name:
             raise ValueError("missing run metadata")
         elif pubmed:
-            _, truth = benchmark("pubmedqa", self.pubmed_labels)
+            _, truth = benchmark("pubmedqa")
             if (len(data) != len(truth) or {r["uid"] for r in data} != truth.keys()
                     or any(r.get("status", "success") != "success" for r in data)):
                 raise ValueError("require all 468 unique, successful PubMedQA UIDs")
@@ -87,7 +100,7 @@ class UnifiedEvaluator:
                 raise ValueError(f"{where}: missing or unrecognized {field}")
             group_key = self._get_value(item, ['sub_category', 'task']) or "Default"
             if gt == self.MAYBE:
-                raise ValueError("unresolved truth label; provide a UID mapping for PubMedQA")
+                raise ValueError("expected a binary evaluation label")
             item["eval_metrics"] = {
                 "Ground_Truth": gt, "Prediction": pred,
                 "Is_Correct": int(gt == pred),
@@ -125,27 +138,12 @@ class UnifiedEvaluator:
             })
         return results
 
-    def _compute_token_f1(self, pred, gt):
-        def tokens(s):
-            s = str(s).lower().translate(str.maketrans('', '', string.punctuation))
-            return [w for w in s.split() if w not in STOPWORDS and w.strip()]
-        p_t, g_t = tokens(pred), tokens(gt)
-        if not p_t or not g_t:
-            return 0.0
-        common = Counter(p_t) & Counter(g_t)
-        hit = sum(common.values())
-        p = hit / len(p_t)
-        r = hit / len(g_t)
-        return (2 * p * r) / (p + r) if (p + r) > 0 else 0.0
-
-    _read_predictions = staticmethod(read_records)
-
     def evaluate_descriptive_tasks(self, file_path, save_single=False):
         from dataclasses import asdict
         from evaluation.gav import GAVJudge, Score, prompt_hash, texts
         path = Path(file_path)
         name = path.name
-        data = self._read_predictions(path)
+        data = read_records(path)
         seen = set()
         for row in data:
             uid = row.get("uid", row.get("id"))
@@ -173,11 +171,11 @@ class UnifiedEvaluator:
             has_answer = any(item.get(k) is not None for k in
                              ("final_pred", "repaired_pred", "pred", "response", "output"))
             valid_row = status == "success" and gt.strip() and has_answer
-            rf = self._compute_token_f1(final, gt) if valid_row else None
+            rf = token_f1(final, gt) if valid_row else None
             if rf is not None:
                 rep_f1s.append(rf)
                 if base.strip():
-                    base_f1s.append(self._compute_token_f1(base, gt))
+                    base_f1s.append(token_f1(base, gt))
                     edited_flags.append(bool(item.get("edited", False)))
 
             if judge is None:
@@ -255,7 +253,7 @@ class UnifiedEvaluator:
         """Use a shared reference for a comparison across methods."""
         from sklearn.metrics import average_precision_score
 
-        data = self._read_predictions(file_path)
+        data = read_records(file_path)
         name = os.path.basename(file_path)
         all_scores, all_labels = [], []
         candidates = {}
@@ -348,7 +346,6 @@ if __name__ == "__main__":
                         help="Score every file in this folder (auto-routed by name).")
     parser.add_argument('--target_files', type=str, nargs='+', default=None,
                         help="Score one or more specific files.")
-    parser.add_argument("--pubmed_labels", help="Eight PubMedQA UID decisions for the 468-item protocol")
     parser.add_argument("--gav", choices=("off", "gpt-4o"), default="off",
                         help="Score factual accuracy with GPT-4o and the Figure 9 prompt.")
     parser.add_argument("--gav-model", help="Pin a GPT-4o snapshot, e.g. gpt-4o-2024-08-06")
@@ -366,8 +363,7 @@ if __name__ == "__main__":
     if not args.target_folder and not args.target_files:
         parser.error("provide --target_folder or --target_files")
 
-    evaluator = UnifiedEvaluator(gav=args.gav, gav_model=args.gav_model,
-                                 pubmed_labels=args.pubmed_labels)
+    evaluator = UnifiedEvaluator(gav=args.gav, gav_model=args.gav_model)
 
     files = (args.target_files or
              glob.glob(os.path.join(args.target_folder, "*.json*")))

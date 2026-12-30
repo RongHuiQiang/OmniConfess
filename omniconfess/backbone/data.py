@@ -138,10 +138,11 @@ def _alias_legacy(item):
 
 
 def load_dataset(data_path, data_root):
-    """Normalize annotations and keep the original record under _raw."""
+    """Normalize inference records without evaluation-only labels."""
     items = read_records(data_path)
     normalized = []
     for i, raw in enumerate(items):
+        raw.pop("evaluation_label", None)
         item = _alias_legacy(raw)
         entry = {
             'id':          str(item.get('id', item.get('video_id', i))),

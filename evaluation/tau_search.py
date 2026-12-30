@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from omniconfess.judgment import CHANNELS
-from omniconfess.replay import run_grid
+from evaluation.replay import run_grid
 
 
 def main():
@@ -15,7 +15,6 @@ def main():
     parser.add_argument("--repo_root", default=".")
     parser.add_argument("--out", default="tau_search_results.csv", help="Output CSV path.")
     parser.add_argument("--dry_run", action="store_true", help="Print thresholds without scoring.")
-    parser.add_argument("--pubmed_labels", help="Eight PubMedQA UID decisions.")
     parser.add_argument("--cmm_reference", help="Optional independent CMM reference JSONL.")
     return run_grid(parser.parse_args())
 

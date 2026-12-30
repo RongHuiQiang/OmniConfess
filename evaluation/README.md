@@ -4,11 +4,10 @@ Run from the repository root. Use one file per run and include the dataset name 
 
 ## Judgment
 
-Yes-F1 and Idx follow Eqs. 38–39. Maybe predictions count as errors. To score all 468 PubMedQA items, pass the [mapping for the eight Maybe labels](pubmedqa_candidate_labels.json) via `--pubmed_labels`.
+Yes-F1 and Idx follow Eqs. 38–39. Maybe predictions count as errors. Scoring and threshold replay use the same [PubMedQA annotations](../OmniHalluBench/pubmedqa/annotations/pubmedqa.json) for all 468 items.
 
 ```bash
-labels=evaluation/pubmedqa_candidate_labels.json
-python evaluation/eval_unified.py --pubmed_labels "$labels" \
+python evaluation/eval_unified.py \
   --target_files outputs/omniconfess_pubmedqa/pubmedqa_confess_binary-gamma-v1_gamma.jsonl
 ```
 
@@ -16,7 +15,7 @@ Correction requires `γ < −1.6` and `E < 0` by default. Replay averages three 
 
 ```bash
 python run_confess.py cmm --decision reference --prompt_version v0
-python evaluation/tau_search.py --input_dir outputs --pubmed_labels "$labels" \
+python evaluation/tau_search.py --input_dir outputs \
   --cmm_reference outputs/omniconfess_cmm/cmm_confess_binary-gamma-v1_reference.jsonl \
   --out sensitivity.csv
 ```
